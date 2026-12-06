@@ -1,17 +1,66 @@
 import { NextRequest, NextResponse } from "next/server";
-import { SectorsClient } from "@/lib/sectors/client";
+import { getMarketProvider } from "@/lib/market";
+import { guardRateLimit, RATE_LIMIT_RULES } from "@/lib/security/rate-limit";
+import { runAnalysis } from "@/lib/agent/analysis-service";
 import { classifyInputAndExtractClaims } from "@/lib/agent/classifier";
 import { executeEvidencePlan } from "@/lib/agent/coordinator";
 import { synthesizeIntelligenceReport } from "@/lib/agent/synthesizer";
 import { callOpenRouter } from "@/lib/agent/openrouter";
 import { extractVisionDataWithClaude } from "@/lib/agent/vision";
-import { AnalysisMode } from "@/lib/agent/types";
-import { sectorsErrorMessage } from "@/lib/sectors/errors";
+import { AnalysisMode, CompanyIntelligenceReport } from "@/lib/agent/types";
+import { marketDataErrorMessage } from "@/lib/market/errors";
 import {
   searchSemanticReportCache,
   upsertReportToVectorCache,
-  getTodayWIB,
 } from "@/lib/vector/qdrant";
+import { getOwnerId, setOwnerCookie } from "@/lib/session/cookie";
+import {
+  SessionConflictError,
+  applyActiveSymbol,
+  createSession,
+  getSession,
+  mutateSession,
+  newOwnerId,
+  newSessionId,
+} from "@/lib/session/store";
+import { storeSessionReport } from "@/lib/session/report";
+
+async function persistActiveReport(
+  req: NextRequest,
+  requestedSessionId: string | undefined,
+  report: CompanyIntelligenceReport
+): Promise<NextResponse> {
+  const ownerId = getOwnerId(req) ?? newOwnerId();
+  const sessionId = requestedSessionId ?? newSessionId();
+  const existing = await getSession(ownerId, sessionId);
+  if (!existing) {
+    await createSession(ownerId, sessionId);
+  }
+  const symbol = report.symbol.toUpperCase().replace(/\.JK$/, "");
+  const normalizedReport =
+    report.symbol === symbol ? report : { ...report, symbol };
+  const activeReportId = await storeSessionReport(
+    ownerId,
+    sessionId,
+    normalizedReport
+  );
+
+  const session = await mutateSession(ownerId, sessionId, (current) => ({
+    ...applyActiveSymbol(current, symbol),
+    activeReportId,
+  }));
+  if (!session) {
+    throw new SessionConflictError(sessionId);
+  }
+
+  const response = NextResponse.json({
+    success: true,
+    report: normalizedReport,
+    sessionId: session.id,
+  });
+  setOwnerCookie(response, ownerId);
+  return response;
+}
 
 export async function POST(req: NextRequest) {
   const limited = await guardRateLimit(req, "analyze", RATE_LIMIT_RULES.analyze);
@@ -23,12 +72,57 @@ export async function POST(req: NextRequest) {
     const mode: AnalysisMode = body.mode === "quick" ? "quick" : "full";
     let confirmedSymbol = body.confirmedSymbol?.trim()?.toUpperCase()?.replace(".JK", "");
     const images: string[] = Array.isArray(body.images) ? body.images : [];
+    const requestedSessionId =
+      typeof body.sessionId === "string" ? body.sessionId : undefined;
+    if (
+      requestedSessionId !== undefined &&
+      !/^[A-Za-z0-9_-]{1,64}$/.test(requestedSessionId)
+    ) {
+      return NextResponse.json(
+        { error: "sessionId tidak valid." },
+        { status: 400 }
+      );
+    }
 
     if (!prompt && images.length === 0) {
       return NextResponse.json(
         { error: "Prompt atau gambar analisis tidak boleh kosong." },
         { status: 400 }
       );
+    }
+
+    // Text-only requests use the current analysis service. The legacy
+    // pipeline below stays for image requests that need vision extraction.
+    if (images.length === 0) {
+      const result = await runAnalysis({
+        prompt,
+        mode,
+        confirmedSymbol,
+        sessionId: requestedSessionId,
+      });
+      if (result.type === "error") {
+        return NextResponse.json(
+          { error: result.message },
+          { status: result.status }
+        );
+      }
+      if (result.type === "message") {
+        return NextResponse.json({
+          success: true,
+          assistantMessage: result.message,
+          conversation: true,
+        });
+      }
+      if (result.type === "confirmation") {
+        return NextResponse.json({
+          success: true,
+          needsConfirmation: true,
+          candidateSymbol: result.candidateSymbol,
+          message: result.message,
+          classification: result.classification,
+        });
+      }
+      return await persistActiveReport(req, requestedSessionId, result.report);
     }
 
     // Step 0: Stage 1 Pipeline (Vision Extraction with Multimodal Claude 3.7 Sonnet)
@@ -45,16 +139,20 @@ export async function POST(req: NextRequest) {
 
     // Fast-path: Check semantic cache if confirmedSymbol is passed
     if (confirmedSymbol && /^[A-Z]{4}$/.test(confirmedSymbol)) {
-      const cacheCheck = await searchSemanticReportCache(prompt, confirmedSymbol, 0.88, mode);
+      const cacheCheck = await searchSemanticReportCache(
+        prompt,
+        confirmedSymbol,
+        0.88,
+        mode,
+        undefined,
+        requestedSessionId
+      );
       if (cacheCheck.isMatch && cacheCheck.isFresh && cacheCheck.payload?.report) {
-        return NextResponse.json({
-          success: true,
-          report: {
-            ...cacheCheck.payload.report,
-            fromVectorCache: true,
-            cacheScore: Number(cacheCheck.score.toFixed(3)),
-            cacheDate: cacheCheck.payload.capturedDate,
-          },
+        return await persistActiveReport(req, requestedSessionId, {
+          ...cacheCheck.payload.report,
+          fromVectorCache: true,
+          cacheScore: Number(cacheCheck.score.toFixed(3)),
+          cacheDate: cacheCheck.payload.capturedDate,
         });
       }
     }
@@ -101,34 +199,42 @@ DILARANG memberikan rekomendasi beli/jual ilegal (selalu sertakan disclaimer edu
       return NextResponse.json(
         {
           needsConfirmation: true,
-          candidateSymbol: result.candidateSymbol,
-          message: result.message,
-          classification: result.classification,
+          candidateSymbol: classification.symbol || "",
+          message:
+            "Tidak dapat mendeteksi kode saham IDX 4 huruf secara pasti. Silakan konfirmasi kode saham.",
+          classification,
         },
         { status: 200 }
       );
     }
 
     // Step 1b: Semantic Vector Cache Check with targetSymbol
+    let cacheHit: Awaited<
+      ReturnType<typeof searchSemanticReportCache>
+    > | null = null;
     try {
-      const cacheHit = await searchSemanticReportCache(prompt, targetSymbol, 0.88, mode);
-      if (cacheHit.isMatch && cacheHit.isFresh && cacheHit.payload?.report) {
-        return NextResponse.json({
-          success: true,
-          report: {
-            ...cacheHit.payload.report,
-            fromVectorCache: true,
-            cacheScore: Number(cacheHit.score.toFixed(3)),
-            cacheDate: cacheHit.payload.capturedDate,
-          },
-        });
-      }
+      cacheHit = await searchSemanticReportCache(
+        prompt,
+        targetSymbol,
+        0.88,
+        mode,
+        undefined,
+        requestedSessionId
+      );
     } catch (e) {
       // ignore cache check errors
     }
+    if (cacheHit?.isMatch && cacheHit.isFresh && cacheHit.payload?.report) {
+      return await persistActiveReport(req, requestedSessionId, {
+        ...cacheHit.payload.report,
+        fromVectorCache: true,
+        cacheScore: Number(cacheHit.score.toFixed(3)),
+        cacheDate: cacheHit.payload.capturedDate,
+      });
+    }
 
     // Step 2: Coordinator & Evidence Collection (Cache Miss / Stale Day)
-    const sectorsClient = new SectorsClient();
+    const sectorsClient = getMarketProvider();
     let evidence;
     try {
       evidence = await executeEvidencePlan(
@@ -174,12 +280,28 @@ BAHAS DENGAN MENDALAM:
     );
 
     // Step 4: Asynchronously update Qdrant Vector Cache with today's capturedDate
-    upsertReportToVectorCache(prompt, targetSymbol, report, mode).catch((err) => {
+    upsertReportToVectorCache(
+      prompt,
+      targetSymbol,
+      report,
+      mode,
+      undefined,
+      requestedSessionId
+    ).catch((err) => {
       console.warn("Failed to async upsert report to Qdrant:", err);
     });
 
-    return NextResponse.json({ success: true, report });
+    return await persistActiveReport(req, requestedSessionId, report);
   } catch (error: any) {
+    if (error instanceof SessionConflictError) {
+      return NextResponse.json(
+        {
+          error: "Sesi sedang diperbarui. Silakan coba lagi.",
+          code: "session_conflict",
+        },
+        { status: 409 }
+      );
+    }
     console.error("Error in /api/analyze:", error);
     return NextResponse.json(
       {

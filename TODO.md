@@ -42,7 +42,7 @@
 - [x] Write robo-trade design: signals, risk limits, fees, paper-first; live broker execution blocked until API access <!-- id=40 priority=high done=2026-11-24 created=2026-11-24 -->
 - [x] Start Qdrant and verify semantic cache health <!-- id=41 priority=medium done=2026-11-27 created=2026-11-24 -->
 - [x] Extend chart: MA/EMA, RSI/MACD, compare overlay, corporate-action markers, watchlist toggle <!-- id=42 priority=medium done=2026-11-27 created=2026-11-24 -->
-- [•] Full IDX fundamentals/flow passes (flow pass running) <!-- id=43 priority=medium created=2026-11-24 -->
+- [x] Full IDX fundamentals/flow passes <!-- id=43 priority=medium done=2026-11-27 created=2026-11-24 -->
 - [x] Build portfolio and dividend tracker (holdings, P&L, dividend calendar) <!-- id=44 priority=medium done=2026-11-27 created=2026-11-24 -->
 - [x] Build BSJP backtest engine (close-to-next-open, fees, slippage, liquidity filters) <!-- id=45 priority=high done=2026-11-26 created=2026-11-24 -->
 - [x] Build BSJP paper runner + Telegram trade journal <!-- id=46 priority=high done=2026-11-26 created=2026-11-24 -->
@@ -82,3 +82,5 @@
 - [ ] Add licensed exchange tick/order-book feed <!-- id=80 priority=medium created=2026-11-27 -->
 - [x] Add HBA coal benchmark to Macro & markets <!-- id=81 priority=medium done=2026-11-27 created=2026-11-27 -->
 - [x] Fix harmonic 429, nav order, and empty workspace watchlist <!-- id=82 priority=high done=2026-11-27 created=2026-11-27 -->
+- [x] Repair main after fork merge and run smoke tests <!-- id=83 priority=high done=2026-11-27 created=2026-11-27 -->
+- [ ] Add automatic IDX filing/news ingestion for financial periods missing from provider <!-- id=84 priority=high created=2026-11-27 -->

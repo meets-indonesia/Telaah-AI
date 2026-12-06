@@ -1,8 +1,53 @@
 import { NextRequest, NextResponse } from "next/server";
 import { callOpenRouter } from "@/lib/agent/openrouter";
 import { extractVisionDataWithClaude } from "@/lib/agent/vision";
+import {
+  ADVICE_REFUSAL,
+  INJECTION_REFUSAL,
+  detectSectorRequest,
+  looksLikeAdviceRequest,
+  looksLikePromptInjection,
+  sanitizeUserPrompt,
+} from "@/lib/agent/conversation";
+import { buildBankShortlistMessage } from "@/lib/screener/bank-screener";
+import { RATE_LIMIT_RULES, guardRateLimit } from "@/lib/security/rate-limit";
 import { CompanyIntelligenceReport } from "@/lib/agent/types";
 import { extractValuationMultiples } from "@/lib/sectors/types";
+import { getOwnerId, setOwnerCookie } from "@/lib/session/cookie";
+import {
+  deleteSessionReport,
+  getSessionReport,
+  reportIdFor,
+  storeSessionReport,
+} from "@/lib/session/report";
+import { answerTheoryQuestion } from "@/lib/theory/answer";
+import {
+  SessionConflictError,
+  appendSessionMessages,
+  applyActiveSymbol,
+  createSession,
+  getSession,
+  mutateSession,
+  newOwnerId,
+  newSessionId,
+} from "@/lib/session/store";
+
+function normalizeSymbol(value: string): string {
+  return value.toUpperCase().replace(/\.JK$/, "");
+}
+
+function isReportEnvelope(
+  value: unknown
+): value is CompanyIntelligenceReport {
+  const report = value as CompanyIntelligenceReport | null;
+  return Boolean(
+    report &&
+      report.symbol &&
+      report.technical &&
+      report.financials &&
+      report.flowLens
+  );
+}
 
 export async function POST(req: NextRequest) {
   const limited = await guardRateLimit(req, "qa", RATE_LIMIT_RULES.qa);
@@ -11,11 +56,11 @@ export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
     const { text: question } = sanitizeUserPrompt(body.question);
-    const report = body.report as CompanyIntelligenceReport | null;
+    let report = body.report as CompanyIntelligenceReport | null;
     const history: Array<{ role: "user" | "assistant"; text: string }> = Array.isArray(body.history) ? body.history : [];
     const images: string[] = Array.isArray(body.images) ? body.images : [];
 
-    if ((!question && images.length === 0) || !report) {
+    if (!question && images.length === 0) {
       return NextResponse.json(
         {
           error:
@@ -23,6 +68,143 @@ export async function POST(req: NextRequest) {
         },
         { status: 400 }
       );
+    }
+
+    const requestedSessionId =
+      typeof body.sessionId === "string" ? body.sessionId : undefined;
+    if (
+      requestedSessionId !== undefined &&
+      !/^[A-Za-z0-9_-]{1,64}$/.test(requestedSessionId)
+    ) {
+      return NextResponse.json(
+        { error: "sessionId tidak valid." },
+        { status: 400 }
+      );
+    }
+
+    if (looksLikePromptInjection(question)) {
+      return NextResponse.json({ success: true, answer: INJECTION_REFUSAL });
+    }
+    if (looksLikeAdviceRequest(question)) {
+      return NextResponse.json({ success: true, answer: ADVICE_REFUSAL });
+    }
+
+    const ownerId = getOwnerId(req) ?? newOwnerId();
+    const sessionId = requestedSessionId ?? newSessionId();
+    const storedSession = await getSession(ownerId, sessionId);
+    let session = storedSession ?? (await createSession(ownerId, sessionId));
+
+    const rawStoredReport = await getSessionReport(ownerId, sessionId);
+    const storedReport =
+      rawStoredReport &&
+      isReportEnvelope(rawStoredReport) &&
+      session.activeReportId === reportIdFor(rawStoredReport)
+        ? rawStoredReport
+        : null;
+    if (rawStoredReport && !storedReport) {
+      await deleteSessionReport(ownerId, sessionId);
+    }
+
+    const clientReport = isReportEnvelope(report) ? report : null;
+    const storedSymbol = storedReport
+      ? normalizeSymbol(storedReport.symbol)
+      : null;
+    const clientSymbol = clientReport
+      ? normalizeSymbol(clientReport.symbol)
+      : null;
+    if (storedReport && (!clientReport || clientSymbol === storedSymbol)) {
+      report = storedReport;
+    } else if (clientReport) {
+      report = clientReport;
+    }
+
+    if (!isReportEnvelope(report)) {
+      return NextResponse.json(
+        {
+          error:
+            "Pertanyaan dan laporan lengkap harus disertakan. Laporan mungkin kedaluwarsa; muat ulang emiten.",
+        },
+        { status: 400 }
+      );
+    }
+
+    const symbol = normalizeSymbol(report.symbol);
+    report = { ...report, symbol };
+    const bound = await mutateSession(ownerId, sessionId, (current) =>
+      applyActiveSymbol(current, symbol)
+    );
+    if (!bound) throw new SessionConflictError(sessionId);
+    session = bound;
+
+    if (
+      !storedReport ||
+      normalizeSymbol(storedReport.symbol) !== symbol ||
+      session.activeReportId === null
+    ) {
+      const activeReportId = await storeSessionReport(
+        ownerId,
+        sessionId,
+        report
+      );
+      const updated = await mutateSession(ownerId, sessionId, (current) => ({
+        ...applyActiveSymbol(current, symbol),
+        activeReportId,
+      }));
+      if (!updated) throw new SessionConflictError(sessionId);
+      session = updated;
+    }
+
+    const safeHistory = history
+      .filter(
+        (message) =>
+          message &&
+          (message.role === "user" || message.role === "assistant") &&
+          typeof message.text === "string"
+      )
+      .slice(-6)
+      .map((message) => ({
+        role: message.role,
+        text: message.text.slice(0, 4000),
+        at: new Date().toISOString(),
+      }));
+
+    if (session.messages.length === 0 && safeHistory.length > 0) {
+      const seeded = await appendSessionMessages(
+        ownerId,
+        sessionId,
+        safeHistory
+      );
+      if (seeded) session = seeded;
+    }
+
+    if (images.length === 0) {
+      const theoryAnswer = await answerTheoryQuestion(question);
+      if (theoryAnswer) {
+        const now = new Date().toISOString();
+        await appendSessionMessages(ownerId, sessionId, [
+          {
+            role: "user",
+            text: question || "Pertanyaan teori",
+            at: now,
+          },
+          { role: "assistant", text: theoryAnswer.answer, at: now },
+        ]);
+        const response = NextResponse.json({
+          success: true,
+          answer: theoryAnswer.answer,
+          citations: theoryAnswer.citations,
+          sessionId,
+        });
+        setOwnerCookie(response, ownerId);
+        return response;
+      }
+    }
+
+    if (detectSectorRequest(question)) {
+      return NextResponse.json({
+        success: true,
+        answer: await buildBankShortlistMessage(),
+      });
     }
 
     let visionContext = "";
@@ -45,7 +227,10 @@ KEPRIBADIAN & CARA MENJAWAB:
    - Jaga gaya bahasa tetap santai, tajam, profesional, ramah ritel, dan berwawasan institusional tanpa rekomendasi beli/jual ilegal.`;
 
     const multiples = extractValuationMultiples(report.valuation);
-    const recentHistoryText = history.slice(-6).map((h) => `${h.role === "user" ? "Pengguna" : "Copilot"}: ${h.text}`).join("\n");
+    const recentHistoryText = session.messages
+      .slice(-6)
+      .map((message) => `${message.role === "user" ? "Pengguna" : "Copilot"}: ${message.text}`)
+      .join("\n");
 
     const userPrompt = `Konteks Ringkasan Pasar Modal ${report.symbol} (${report.companyName}):
 - Sektor / Subsektor: ${report.overview?.sector || "N/A"} / ${report.overview?.sub_sector || "N/A"}
@@ -77,8 +262,33 @@ ${visionContext}${recentHistoryText ? `Riwayat Percakapan Sebelumnya:\n${recentH
         `*Catatan:* Gunakan menu Studio 360° jika ingin melihat grafik candlestick dan broker summary detail.`;
     }
 
-    return NextResponse.json({ success: true, answer });
+    const now = new Date().toISOString();
+    await appendSessionMessages(ownerId, sessionId, [
+      {
+        role: "user",
+        text: question || "Tolong analisis terkait emiten ini.",
+        at: now,
+      },
+      { role: "assistant", text: answer, at: now },
+    ]);
+
+    const response = NextResponse.json({
+      success: true,
+      answer,
+      sessionId,
+    });
+    setOwnerCookie(response, ownerId);
+    return response;
   } catch (error: any) {
+    if (error instanceof SessionConflictError) {
+      return NextResponse.json(
+        {
+          error: "Sesi sedang diperbarui. Silakan coba lagi.",
+          code: "session_conflict",
+        },
+        { status: 409 }
+      );
+    }
     console.error("Error in /api/qa:", error);
     return NextResponse.json(
       { error: error.message || "Gagal memproses pertanyaan lanjutan." },

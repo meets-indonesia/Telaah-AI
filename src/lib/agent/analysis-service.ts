@@ -3,23 +3,33 @@ import { executeEvidencePlan } from "./coordinator";
 import { synthesizeIntelligenceReport } from "./synthesizer";
 import { AnalysisMode, CompanyIntelligenceReport } from "./types";
 import {
+  ADVICE_REFUSAL,
   INJECTION_REFUSAL,
   NO_SYMBOL_MESSAGE,
   conversationalReply,
   detectConversationalIntent,
   detectSectorRequest,
+  looksLikeAdviceRequest,
   looksLikePromptInjection,
   sanitizeUserPrompt,
 } from "./conversation";
 import { buildBankShortlistMessage } from "@/lib/screener/bank-screener";
+import { answerTheoryQuestion } from "@/lib/theory/answer";
 import { getMarketProvider } from "@/lib/market";
+import { hasNewerFundamentalUpdate } from "@/lib/market/financial-overrides";
 import {
   getTodayWIB,
   searchSemanticReportCache,
   upsertReportToVectorCache,
 } from "@/lib/vector/qdrant";
 import { cacheGet, cacheSet, hashKey } from "@/lib/storage/json-cache";
+import { reportCacheScope } from "@/lib/vector/cache-scope";
 import { searchHarmonicKnowledge } from "@/lib/vector/harmonic-knowledge";
+import {
+  getDocumentIndexVersion,
+  retrieveDocumentEvidence,
+} from "@/lib/rag/service";
+import { routeDocumentQuery } from "@/lib/rag/retrieval";
 
 const HARMONIC_TERMS =
   /harmonic|prz|gartley|bat|butterfly|crab|shark|cypher/i;
@@ -41,14 +51,24 @@ function harmonicKnowledgeReply(
   ].join("\n\n");
 }
 
-function exactTerminalKey(
+export function exactTerminalKey(
   prompt: string,
   mode: AnalysisMode,
-  symbol: string
+  symbol: string,
+  ragVersion?: string,
+  sessionId?: string
 ): string {
   return `terminal:exact:${getTodayWIB()}:${hashKey(
-    `${prompt}|${mode}|${symbol}`
+    `${prompt}|${mode}|${symbol}|${ragVersion ?? "static"}|${reportCacheScope(sessionId)}`
   )}`;
+}
+
+function documentCacheVersion(
+  prompt: string,
+  symbol?: string
+): string | undefined {
+  if (!routeDocumentQuery(prompt, { symbol }).useDocuments) return undefined;
+  return getDocumentIndexVersion();
 }
 
 export type AnalysisResult =
@@ -66,11 +86,16 @@ export interface AnalysisInput {
   prompt: unknown;
   mode?: AnalysisMode | string;
   confirmedSymbol?: unknown;
+  sessionId?: string;
 }
 
 export async function runAnalysis(input: AnalysisInput): Promise<AnalysisResult> {
   const { text: prompt, tooLong } = sanitizeUserPrompt(input.prompt);
   const mode: AnalysisMode = input.mode === "quick" ? "quick" : "full";
+  const sessionId =
+    typeof input.sessionId === "string" && input.sessionId.trim()
+      ? input.sessionId.trim()
+      : undefined;
   const confirmedSymbol = String(input.confirmedSymbol || "")
     .trim()
     .toUpperCase()
@@ -93,6 +118,9 @@ export async function runAnalysis(input: AnalysisInput): Promise<AnalysisResult>
   if (looksLikePromptInjection(prompt)) {
     return { type: "message", message: INJECTION_REFUSAL };
   }
+  if (looksLikeAdviceRequest(prompt)) {
+    return { type: "message", message: ADVICE_REFUSAL };
+  }
 
   if (
     !confirmedSymbol &&
@@ -102,6 +130,13 @@ export async function runAnalysis(input: AnalysisInput): Promise<AnalysisResult>
     const hits = await searchHarmonicKnowledge(prompt, { limit: 3 });
     const reply = harmonicKnowledgeReply(prompt, hits);
     if (reply) return { type: "message", message: reply };
+  }
+
+  if (!confirmedSymbol) {
+    const theoryAnswer = await answerTheoryQuestion(prompt);
+    if (theoryAnswer) {
+      return { type: "message", message: theoryAnswer.answer };
+    }
   }
 
   const sectorRequest = detectSectorRequest(prompt);
@@ -116,9 +151,19 @@ export async function runAnalysis(input: AnalysisInput): Promise<AnalysisResult>
 
   // Exact prompt cache: avoids even the embedding call for a repeat prompt.
   if (confirmedSymbol && /^[A-Z]{4}$/.test(confirmedSymbol)) {
-    const exactKey = exactTerminalKey(prompt, mode, confirmedSymbol);
+    const ragVersion = documentCacheVersion(prompt, confirmedSymbol);
+    const exactKey = exactTerminalKey(
+      prompt,
+      mode,
+      confirmedSymbol,
+      ragVersion,
+      sessionId
+    );
     const exact = await cacheGet<CompanyIntelligenceReport>(exactKey);
-    if (exact) {
+    if (
+      exact &&
+      !hasNewerFundamentalUpdate(confirmedSymbol, exact.fundamentalUpdate?.periodEnd)
+    ) {
       return {
         type: "report",
         report: {
@@ -129,8 +174,23 @@ export async function runAnalysis(input: AnalysisInput): Promise<AnalysisResult>
         },
       };
     }
-    const cacheCheck = await searchSemanticReportCache(prompt, confirmedSymbol, 0.88, mode);
-    if (cacheCheck.isMatch && cacheCheck.isFresh && cacheCheck.payload?.report) {
+    const cacheCheck = await searchSemanticReportCache(
+      prompt,
+      confirmedSymbol,
+      0.88,
+      mode,
+      ragVersion,
+      sessionId
+    );
+    if (
+      cacheCheck.isMatch &&
+      cacheCheck.isFresh &&
+      cacheCheck.payload?.report &&
+      !hasNewerFundamentalUpdate(
+        confirmedSymbol,
+        cacheCheck.payload.report.fundamentalUpdate?.periodEnd
+      )
+    ) {
       await cacheSet(exactKey, cacheCheck.payload.report, 18 * 3600);
       return {
         type: "report",
@@ -183,9 +243,19 @@ export async function runAnalysis(input: AnalysisInput): Promise<AnalysisResult>
   }
 
   // Step 1b: Exact cache, then semantic vector cache with targetSymbol.
-  const exactKey = exactTerminalKey(prompt, mode, targetSymbol);
+  const targetRagVersion = documentCacheVersion(prompt, targetSymbol);
+  const exactKey = exactTerminalKey(
+    prompt,
+    mode,
+    targetSymbol,
+    targetRagVersion,
+    sessionId
+  );
   const exact = await cacheGet<CompanyIntelligenceReport>(exactKey);
-  if (exact) {
+  if (
+    exact &&
+    !hasNewerFundamentalUpdate(targetSymbol, exact.fundamentalUpdate?.periodEnd)
+  ) {
     return {
       type: "report",
       report: {
@@ -196,8 +266,23 @@ export async function runAnalysis(input: AnalysisInput): Promise<AnalysisResult>
       },
     };
   }
-  const cacheHit = await searchSemanticReportCache(prompt, targetSymbol, 0.88, mode);
-  if (cacheHit.isMatch && cacheHit.isFresh && cacheHit.payload?.report) {
+  const cacheHit = await searchSemanticReportCache(
+    prompt,
+    targetSymbol,
+    0.88,
+    mode,
+    targetRagVersion,
+    sessionId
+  );
+  if (
+    cacheHit.isMatch &&
+    cacheHit.isFresh &&
+    cacheHit.payload?.report &&
+    !hasNewerFundamentalUpdate(
+      targetSymbol,
+      cacheHit.payload.report.fundamentalUpdate?.periodEnd
+    )
+  ) {
     await cacheSet(exactKey, cacheHit.payload.report, 18 * 3600);
     return {
       type: "report",
@@ -220,18 +305,41 @@ export async function runAnalysis(input: AnalysisInput): Promise<AnalysisResult>
     classification.claims
   );
 
-  // Step 3: Synthesis Guard & Final Report Generation
+  // Step 3: Optional document evidence for narrative questions.
+  const documentEvidence = await retrieveDocumentEvidence(prompt, {
+    symbol: targetSymbol,
+    intent: classification.intent,
+    limit: 5,
+  });
+  if (
+    documentEvidence.route.useDocuments &&
+    documentEvidence.documents.length === 0
+  ) {
+    evidence.dataLimitations.push(
+      "Tidak ada dokumen pendukung (filing/berita) yang ditemukan di indeks."
+    );
+  }
+
+  // Step 4: Synthesis Guard & Final Report Generation
   const report = await synthesizeIntelligenceReport(
     evidence,
     prompt,
     mode,
     classification.intent,
-    classification.claims
+    classification.claims,
+    documentEvidence.documents
   );
 
-  // Step 4: Save the exact prompt result and asynchronously update Qdrant.
+  // Step 5: Save the exact prompt result and asynchronously update Qdrant.
   await cacheSet(exactKey, report, 18 * 3600);
-  upsertReportToVectorCache(prompt, targetSymbol, report, mode)
+  upsertReportToVectorCache(
+    prompt,
+    targetSymbol,
+    report,
+    mode,
+    targetRagVersion,
+    sessionId
+  )
     .then((ok) => {
       if (!ok) console.warn("Qdrant vector cache upsert did not complete.");
     })
